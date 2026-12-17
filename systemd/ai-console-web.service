@@ -1,0 +1,15 @@
+[Unit]
+Description=AI Services HTTP Console
+After=network-online.target pve-cluster.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=-/etc/default/ai-console-web
+ExecStart=/usr/bin/python3 /usr/local/bin/ai-console-web.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

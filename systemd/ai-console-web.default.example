@@ -1,0 +1,43 @@
+# HTTP bind address and port on the Proxmox VE host
+# Tip: set AI_CONSOLE_HOST to a management LAN or VPN IP to restrict exposure
+AI_CONSOLE_HOST=0.0.0.0
+AI_CONSOLE_PORT=80
+
+# Optional custom node label shown in the header (defaults to short hostname)
+#NODE_LABEL=pve-node01
+
+# Secondary clock timezone (IANA name + short UI label) alongside UTC
+LOCAL_TZ=Europe/Zurich
+LOCAL_TZ_LABEL=Zurich
+
+# Primary inference LXC container ID (used for status checks, pct restarts,
+# and automatic nvidia-smi fallback when drivers are used inside an LXC guest)
+INFERENCE_CT=245
+# Optional explicit container ID for nvidia-smi fallback (defaults to INFERENCE_CT)
+#NVIDIA_CT=200
+
+# Ollama HTTP endpoint (leave empty if Ollama is not used on this node)
+OLLAMA_URL=http://192.0.2.245:11434
+# Optional custom label in the Services table (auto-detects Vulkan iGPU if unset)
+#OLLAMA_LABEL="Ollama (Vulkan iGPU)"
+
+# Space-separated Ollama models to preload into VRAM with keep_alive=-1 via "Warmup GPU"
+WARMUP_MODELS="qwen2.5:7b"
+
+# Optional Open WebUI endpoint
+OPENWEBUI_URL=
+
+# Optional Strata OpenAI-compatible gateway (key injected server-side on /strata)
+STRATA_URL=
+STRATA_KEY=CHANGE_ME
+#STRATA_LABEL="Strata"
+
+# Optional Hermes Agent gateway (key injected server-side on /hermes)
+HERMES_CT=
+HERMES_URL=
+HERMES_KEY=CHANGE_ME
+
+# Host web terminal (ttyd) and Proxmox VE web UI links
+# Defaults automatically to http://<hostname>:7681 and https://<hostname>:8006
+#TTYD_URL=http://192.0.2.10:7681
+#PVE_URL=https://192.0.2.10:8006

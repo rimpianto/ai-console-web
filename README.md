@@ -1,18 +1,19 @@
 # ai-console-web
 
-Lightweight, zero-dependency Python 3 HTTP console for Proxmox VE nodes running local AI inference workloads. Provides real-time host, LXC/QEMU guest, and NVIDIA / AMD Vulkan GPU telemetry alongside service health checks, lifecycle actions, and a server-side authenticated API inspect bridge — all in a single self-contained script.
+Lightweight, zero-dependency Python 3 HTTP console for Proxmox VE nodes (both local AI inference hosts and general LXC/VM fleet nodes). Provides real-time host, LXC/QEMU CPU, RAM, and physical disk telemetry, NVIDIA / AMD Vulkan GPU metrics, service health checks with one-click launch links, lifecycle actions, and a server-side authenticated API inspect bridge — all in a single self-contained script.
 
 ## Features
 
-- **Service monitoring:** live status checks for local endpoints (Ollama, Open WebUI, Strata, Hermes Gateway, ttyd, Proxmox VE) with quick restart triggers (`systemctl` / `pct`).
+- **Service monitoring & fleet launcher:** live status checks for AI endpoints (Ollama, Open WebUI, Strata, Hermes Gateway), host services (ttyd, Proxmox VE, Proxmox Backup Server), and custom LXC/host endpoints (`EXTRA_SERVICES`) with quick launch (`Open ↗`) and restart triggers (`systemctl` / `pct`).
 - **Server-side API bridge:** authenticated inspect views (`/hermes`, `/strata`) that inject Bearer tokens server-side without exposing API keys in the browser, plus an `/ollama` inspect view combining resident VRAM models (`/api/ps`) and installed tags (`/api/tags`).
-- **Direct kernel telemetry:** reads host hardware specs and metrics (`/proc`, DMI, `hwmon` / thermal zones, ZFS ARC `arcstats`, swap, rootfs) plus LXC and QEMU CPU and RAM directly from cgroup v2 and `/proc` (no `pvesh` polling latency).
+- **Direct kernel & storage telemetry:** reads host hardware specs and metrics (`/proc`, DMI, `hwmon` / thermal zones, ZFS ARC `arcstats`, swap, rootfs) plus LXC and QEMU CPU, RAM, and **physical rootfs/volume disk usage** directly from cgroup v2, `/proc/<pid>/root` `statvfs`, ZFS subvolumes/zvols, and LVM-thin volumes (zero `pvesh` or `pct exec` polling latency).
 - **GPU / VRAM & Unified Memory panel (NVIDIA & Vulkan):**
   - **NVIDIA GPUs (`nvidia-smi`):** tracks core utilization, VRAM usage, temperature, and power draw / power limit via `nvidia-smi` on the host, with automatic `pct exec` fallback into an LXC inference container — suited for monitoring both CUDA and Vulkan inference workloads.
   - **AMD iGPUs / APUs (`amdgpu` sysfs):** zero-overhead sysfs telemetry (`/sys/class/drm/card*/device`) reporting core utilization, active shader clock (`pp_dpm_sclk`), temperature, power draw, and split UMA (BIOS-carved VRAM) + GTT (shared system memory) active Vulkan memory budget.
   - **Resident Ollama models & GPU warmup:** displays currently loaded models, VRAM footprint, GPU offload percentage, and context length (`/api/ps`), with a one-click **Warmup GPU** action (`keep_alive: -1`).
+  - **Adaptive panel visibility (`GPU_PANEL=auto`):** automatically hides the GPU panel on general-purpose or storage Proxmox nodes that have neither an active compute GPU nor Ollama configured.
   - *(Optional / planned: multi-vendor Vulkan ICD and API/device capability discovery via `vulkaninfo`.)*
-- **Guest lifecycle controls:** dynamic discovery of all LXC containers (`/etc/pve/lxc`) and QEMU VMs (`/etc/pve/qemu-server`) with Start, Reboot, and Stop actions (`pct` / `qm`).
+- **Guest lifecycle & service launch controls:** dynamic discovery of all LXC containers (`/etc/pve/lxc`) and QEMU VMs (`/etc/pve/qemu-server`) with CPU, RAM, physical Disk usage bars, optional per-guest service launch buttons (`GUEST_URLS`), and Start, Reboot, and Stop actions (`pct` / `qm`).
 - **Dual clock & versioning:** live UTC / local timezone clock (IANA) and explicit version reporting (`--version` and UI header).
 
 ## Requirements
@@ -76,6 +77,10 @@ All runtime settings are read from environment variables (loaded automatically f
 | `HERMES_KEY` | *(empty)* | Bearer API key injected server-side for `/hermes` and health checks |
 | `TTYD_URL` | `http://<node>:7681` | Optional `ttyd-ai-monitor.service` web terminal URL |
 | `PVE_URL` | `https://<node>:8006` | Proxmox VE web UI URL |
+| `PBS_URL` | auto (`:8007`) | Proxmox Backup Server URL (auto-shown when `proxmox-backup-proxy.service` is active) |
+| `GPU_PANEL` | `auto` | GPU panel display mode (`auto`, `always`, `hide`) |
+| `EXTRA_SERVICES` | *(empty)* | Semicolon-separated custom service rows (`Name\|Target\|URL[\|ProbeURL]`) |
+| `GUEST_URLS` | *(empty)* | Space- or semicolon-separated `vmid=url` map adding `Open ↗` buttons to running guest rows |
 
 ## HTTP Endpoints
 

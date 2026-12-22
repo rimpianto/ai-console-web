@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
+import concurrent.futures
 import html
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -12,7 +14,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"
 NODE_NAME = os.environ.get("NODE_LABEL", socket.gethostname().split(".")[0])
 
 HOST = os.environ.get("AI_CONSOLE_HOST", "0.0.0.0")
@@ -37,6 +39,68 @@ HERMES_KEY = os.environ.get("HERMES_KEY", "").strip()
 
 TTYD_URL = os.environ.get("TTYD_URL", f"http://{NODE_NAME}:7681").strip()
 PVE_URL = os.environ.get("PVE_URL", f"https://{NODE_NAME}:8006").strip()
+PBS_URL = os.environ.get("PBS_URL", "").strip().rstrip("/")
+GPU_PANEL = os.environ.get("GPU_PANEL", "auto").strip().lower() or "auto"
+
+
+def _parse_extra_services(raw):
+    items = []
+    for chunk in (raw or "").replace("\n", ";").split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        parts = [p.strip() for p in chunk.split("|")]
+        if len(parts) == 2:
+            name, url = parts[0], parts[1]
+            target, probe = "", url
+        elif len(parts) == 3:
+            name, target, url = parts[0], parts[1], parts[2]
+            probe = url
+        elif len(parts) >= 4:
+            name, target, url, probe = parts[0], parts[1], parts[2], parts[3]
+        else:
+            continue
+        if not name or not url:
+            continue
+        ct_id = ""
+        m = re.match(r"^CT\s+(\d+)\b", target, re.IGNORECASE)
+        if m:
+            ct_id = m.group(1)
+        elif target.isdigit():
+            ct_id = target
+            target = ""
+        if not target:
+            u = urlparse(url)
+            port = u.port or (443 if u.scheme == "https" else 80)
+            target = f"CT {ct_id} :{port}" if ct_id else f":{port}"
+        elif ct_id and ":" not in target:
+            u = urlparse(url)
+            port = u.port or (443 if u.scheme == "https" else 80)
+            target = f"CT {ct_id} :{port}"
+        items.append({
+            "name": name,
+            "sub": target,
+            "url": url,
+            "probe_url": probe or url,
+            "ct_id": ct_id,
+        })
+    return items
+
+
+def _parse_guest_urls(raw):
+    mapping = {}
+    for tok in re.split(r"[\s;,]+", (raw or "").strip()):
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k.isdigit() and v:
+            mapping[k] = v
+    return mapping
+
+
+EXTRA_SERVICES = _parse_extra_services(os.environ.get("EXTRA_SERVICES", ""))
+GUEST_URLS = _parse_guest_urls(os.environ.get("GUEST_URLS", ""))
 
 
 def url_tcp_up(url, timeout=1.2):
@@ -93,7 +157,7 @@ INSPECT_TPL = """<!doctype html>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; padding: 28px 20px; background: #111214; color: #d8dde6; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  .wrap { max-width: 980px; margin: 0 auto; }
+  .wrap { max-width: 1080px; margin: 0 auto; }
   header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid #262930; }
   .crumb { font: 600 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #eceff4; }
   .crumb a { color: #8b949e; text-decoration: none; }
@@ -154,14 +218,16 @@ async function copyOut(){
 _TELEM_CACHE = {
     "ts": 0.0,
     "host": {},
+    "services": [],
     "guests": [],
-    "gpu": {"ok": False, "gpus": [], "source": "init", "error": "initializing"},
+    "gpu": {"ok": False, "visible": False, "gpus": [], "source": "init", "error": "initializing"},
 }
 _TELEM_LOCK = threading.Lock()
 _SAMPLER_STARTED = False
 _CPU_PREV = {}
 _HOST_CPU_PREV = [0, 0]
 _STATIC_HW = None
+_BLOCK_VOL_CACHE = {"ts": 0.0, "vols": {}}
 _CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 
@@ -540,9 +606,212 @@ def _int_opt(meta, key, default):
         return default
 
 
+def _parse_size_bytes(spec):
+    if not spec:
+        return 0
+    for part in str(spec).split(","):
+        part = part.strip()
+        if part.startswith("size="):
+            raw = part[5:].strip().upper()
+            mult = 1073741824
+            if raw.endswith("K"):
+                mult, raw = 1024, raw[:-1]
+            elif raw.endswith("M"):
+                mult, raw = 1048576, raw[:-1]
+            elif raw.endswith("G"):
+                mult, raw = 1073741824, raw[:-1]
+            elif raw.endswith("T"):
+                mult, raw = 1099511627776, raw[:-1]
+            try:
+                return int(float(raw) * mult)
+            except Exception:
+                return 0
+    return 0
+
+
+def _guest_cfg_disk_bytes(meta, kind):
+    if kind == "lxc":
+        return _parse_size_bytes(meta.get("rootfs", ""))
+    for prefix in ("scsi", "virtio", "sata", "ide"):
+        for idx in range(8):
+            val = meta.get(f"{prefix}{idx}", "")
+            if val and "media=cdrom" not in val:
+                sz = _parse_size_bytes(val)
+                if sz > 0:
+                    return sz
+    return 0
+
+
+def _statvfs_bytes(path):
+    try:
+        st = os.statvfs(path)
+        tot = st.f_frsize * st.f_blocks
+        if tot <= 0:
+            return None
+        free = st.f_frsize * st.f_bavail
+        used = max(0, tot - (st.f_frsize * st.f_bfree))
+        return used, tot, free
+    except Exception:
+        return None
+
+
+def _lxc_any_pid(vmid_str):
+    for d in _lxc_cg_dirs(vmid_str):
+        candidates = [
+            f"{d}/ns/init.scope/cgroup.procs",
+            f"{d}/init.scope/cgroup.procs",
+            f"{d}/ns/cgroup.procs",
+            f"{d}/cgroup.procs",
+        ]
+        for base in (f"{d}/ns", d):
+            if os.path.isdir(base):
+                try:
+                    for sub in os.scandir(base):
+                        if sub.is_dir(follow_symlinks=False):
+                            candidates.append(os.path.join(sub.path, "cgroup.procs"))
+                except Exception:
+                    pass
+        for p in candidates:
+            try:
+                if os.path.exists(p):
+                    for tok in _read_first(p).split():
+                        if tok.isdigit() and os.path.isdir(f"/proc/{tok}/root"):
+                            return tok
+            except Exception:
+                pass
+    lxc_info = "/usr/bin/lxc-info" if os.path.exists("/usr/bin/lxc-info") else shutil.which("lxc-info")
+    if lxc_info:
+        try:
+            r = subprocess.run([lxc_info, "-n", vmid_str, "-pH"], capture_output=True, text=True, timeout=0.8)
+            pid = r.stdout.strip()
+            if r.returncode == 0 and pid.isdigit() and os.path.isdir(f"/proc/{pid}/root"):
+                return pid
+        except Exception:
+            pass
+    return None
+
+
+def _proc_subvol_mounts():
+    mounts = {}
+    try:
+        with open("/proc/mounts", "r") as f:
+            for ln in f:
+                parts = ln.split()
+                if len(parts) < 2:
+                    continue
+                mp = parts[1]
+                m = re.search(r"/subvol-(\d+)-disk-0$", mp)
+                if m:
+                    mounts[m.group(1)] = mp
+    except Exception:
+        pass
+    return mounts
+
+
+def _block_volumes_map():
+    now = time.monotonic()
+    if now - _BLOCK_VOL_CACHE["ts"] < 30.0:
+        return _BLOCK_VOL_CACHE["vols"]
+
+    vols = {}
+    lvs_bin = "/sbin/lvs" if os.path.exists("/sbin/lvs") else (
+        "/usr/sbin/lvs" if os.path.exists("/usr/sbin/lvs") else shutil.which("lvs")
+    )
+    if lvs_bin:
+        try:
+            r = subprocess.run(
+                [lvs_bin, "--noheadings", "--units", "b", "--nosuffix", "-o", "lv_name,lv_size,data_percent"],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+            )
+            if r.returncode == 0:
+                for ln in r.stdout.splitlines():
+                    parts = ln.split()
+                    if len(parts) < 2:
+                        continue
+                    m = re.match(r"^(?:vm|subvol)-(\d+)-disk-0$", parts[0])
+                    if not m:
+                        continue
+                    tot = int(float(parts[1]))
+                    used = None
+                    if len(parts) >= 3:
+                        pct = _fnum(parts[2])
+                        if pct is not None:
+                            used = int(round(tot * (pct / 100.0)))
+                    free = max(0, tot - used) if used is not None else None
+                    vols[m.group(1)] = (used, tot, free)
+        except Exception:
+            pass
+
+    zfs_bin = "/sbin/zfs" if os.path.exists("/sbin/zfs") else (
+        "/usr/sbin/zfs" if os.path.exists("/usr/sbin/zfs") else shutil.which("zfs")
+    )
+    if zfs_bin:
+        try:
+            r = subprocess.run(
+                [zfs_bin, "list", "-Hp", "-t", "volume", "-o", "name,refer,volsize"],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+            )
+            if r.returncode == 0:
+                for ln in r.stdout.splitlines():
+                    parts = ln.split()
+                    if len(parts) < 3:
+                        continue
+                    m = re.search(r"/(?:vm|subvol)-(\d+)-disk-0$", parts[0])
+                    if not m or not parts[1].isdigit() or not parts[2].isdigit():
+                        continue
+                    used = int(parts[1])
+                    tot = int(parts[2])
+                    vols[m.group(1)] = (used, tot, max(0, tot - used))
+        except Exception:
+            pass
+
+    _BLOCK_VOL_CACHE["ts"] = now
+    _BLOCK_VOL_CACHE["vols"] = vols
+    return vols
+
+
+def _guest_disk_fields(vid_s, kind, running, cfg_disk_b, subvol_mounts, block_vols_ref):
+    res = None
+    if kind == "lxc" and running:
+        pid = _lxc_any_pid(vid_s)
+        if pid:
+            res = _statvfs_bytes(f"/proc/{pid}/root")
+    if res is None and kind == "lxc" and vid_s in subvol_mounts:
+        res = _statvfs_bytes(subvol_mounts[vid_s])
+    if res is None:
+        if block_vols_ref[0] is None:
+            block_vols_ref[0] = _block_volumes_map()
+        res = block_vols_ref[0].get(vid_s)
+
+    used_b, tot_b, free_b = res if res is not None else (None, cfg_disk_b or 0, None)
+    if not tot_b and cfg_disk_b:
+        tot_b = cfg_disk_b
+
+    disk_tot_gib = round(tot_b / 1073741824.0, 2) if tot_b > 0 else 0.0
+    disk_used_gib = round(used_b / 1073741824.0, 2) if used_b is not None else None
+    disk_free_gib = round(free_b / 1073741824.0, 2) if free_b is not None else None
+    disk_pct = (
+        round(min(100.0, (used_b / tot_b) * 100.0), 1)
+        if (used_b is not None and tot_b > 0)
+        else None
+    )
+    return {
+        "disk_used_gib": disk_used_gib,
+        "disk_total_gib": disk_tot_gib,
+        "disk_free_gib": disk_free_gib,
+        "disk_pct": disk_pct,
+    }
+
+
 def collect_guests():
     host_cpus = os.cpu_count() or 1
     entries = []
+    subvol_mounts = _proc_subvol_mounts()
+    block_vols_ref = [None]
 
     lxc_dir = "/etc/pve/lxc"
     if os.path.isdir(lxc_dir):
@@ -559,6 +828,7 @@ def collect_guests():
                     "running": _lxc_running(vid_s),
                     "cpus": _int_opt(meta, "cores", 0) or host_cpus,
                     "maxmem": _int_opt(meta, "memory", 0) * 1048576,
+                    "cfg_disk": _guest_cfg_disk_bytes(meta, "lxc"),
                     "pid": None,
                 })
 
@@ -580,15 +850,20 @@ def collect_guests():
                     "running": pid is not None,
                     "cpus": cores * sockets,
                     "maxmem": _int_opt(meta, "memory", 0) * 1048576,
+                    "cfg_disk": _guest_cfg_disk_bytes(meta, "qemu"),
                     "pid": pid,
                 })
 
     now = time.monotonic()
     guests = []
     for e in entries:
+        disk_info = _guest_disk_fields(
+            e["vid_s"], e["kind"], e["running"], e["cfg_disk"], subvol_mounts, block_vols_ref
+        )
+        guest_url = GUEST_URLS.get(e["vid_s"], "")
         if not e["running"]:
             _CPU_PREV.pop(e["key"], None)
-            guests.append({
+            row = {
                 "vmid": e["vmid"],
                 "kind": e["kind"],
                 "name": e["name"],
@@ -598,7 +873,10 @@ def collect_guests():
                 "mem_gib": 0.0,
                 "maxmem_gib": round(e["maxmem"] / 1073741824.0, 2),
                 "ram_pct": 0.0,
-            })
+                "url": guest_url,
+            }
+            row.update(disk_info)
+            guests.append(row)
             continue
 
         cpu_pct = 0.0
@@ -619,7 +897,7 @@ def collect_guests():
             max_b = e["maxmem"] if e["maxmem"] > 0 else _host_mem_bytes()
 
         ram_pct = min(100.0, (used_b / max_b) * 100.0) if max_b > 0 else 0.0
-        guests.append({
+        row = {
             "vmid": e["vmid"],
             "kind": e["kind"],
             "name": e["name"],
@@ -629,7 +907,10 @@ def collect_guests():
             "mem_gib": round(used_b / 1073741824.0, 3),
             "maxmem_gib": round(max_b / 1073741824.0, 2),
             "ram_pct": round(ram_pct, 1),
-        })
+            "url": guest_url,
+        }
+        row.update(disk_info)
+        guests.append(row)
 
     guests.sort(key=lambda item: item["vmid"])
     return guests
@@ -823,8 +1104,10 @@ def collect_gpu():
         sources.append("ollama")
 
     if gpus:
+        visible = GPU_PANEL != "hide"
         return {
             "ok": True,
+            "visible": visible,
             "source": " + ".join(sources),
             "gpus": gpus,
             "models": models,
@@ -832,16 +1115,136 @@ def collect_gpu():
             "warmup_configured": bool(OLLAMA_URL and WARMUP_MODELS),
         }
 
+    visible = True if GPU_PANEL == "always" else (False if GPU_PANEL == "hide" else bool(OLLAMA_URL))
     err = nv_err or "No NVIDIA (nvidia-smi) or AMD (amdgpu sysfs) GPU detected"
-    return {"ok": False, "source": "gpu", "gpus": [], "models": models, "error": err}
+    return {"ok": False, "visible": visible, "source": "gpu", "gpus": [], "models": models, "error": err}
+
+
+def _default_pbs_url():
+    if PBS_URL:
+        return PBS_URL
+    u = urlparse(PVE_URL)
+    host = u.hostname or NODE_NAME
+    return f"https://{host}:8007"
+
+
+def collect_services(gpu):
+    ct_up = _lxc_running(INFERENCE_CT) if INFERENCE_CT else True
+    any_amd = any(x.get("kind") == "amdgpu" for x in (gpu.get("gpus") or []))
+
+    specs = []
+    if OLLAMA_URL:
+        ollama_name = OLLAMA_LABEL or ("Ollama (Vulkan iGPU)" if any_amd else "Ollama")
+        specs.append((
+            ollama_name,
+            url_port_label(INFERENCE_CT, OLLAMA_URL),
+            "/ollama",
+            "ollama_svc",
+            "Restart Ollama",
+            lambda: ct_up and (api_up(f"{OLLAMA_URL}/api/tags") or url_tcp_up(OLLAMA_URL)),
+        ))
+
+    if OPENWEBUI_URL:
+        specs.append((
+            "Open WebUI",
+            url_port_label(INFERENCE_CT, OPENWEBUI_URL),
+            OPENWEBUI_URL,
+            "ct_infer" if INFERENCE_CT else "",
+            f"Reboot CT {INFERENCE_CT}" if INFERENCE_CT else "",
+            lambda: api_up(OPENWEBUI_URL) or url_tcp_up(OPENWEBUI_URL),
+        ))
+
+    if STRATA_URL:
+        specs.append((
+            STRATA_LABEL,
+            url_port_label(INFERENCE_CT, STRATA_URL),
+            "/strata",
+            "ct_infer" if INFERENCE_CT else "",
+            f"Reboot CT {INFERENCE_CT}" if INFERENCE_CT else "",
+            lambda: api_up(f"{STRATA_URL}/v1/models", STRATA_KEY) or url_tcp_up(STRATA_URL),
+        ))
+
+    if HERMES_URL:
+        specs.append((
+            "Hermes Gateway",
+            url_port_label(HERMES_CT, HERMES_URL),
+            "/hermes",
+            "ct_hermes" if HERMES_CT else "",
+            f"Reboot CT {HERMES_CT}" if HERMES_CT else "",
+            lambda: api_up(f"{HERMES_URL}/v1/models", HERMES_KEY) or url_tcp_up(HERMES_URL),
+        ))
+
+    for es in EXTRA_SERVICES:
+        es_ct = es["ct_id"]
+        es_probe = es["probe_url"]
+        specs.append((
+            es["name"],
+            es["sub"],
+            es["url"],
+            "",
+            "",
+            lambda ct=es_ct, pr=es_probe: (not ct or _lxc_running(ct)) and url_tcp_up(pr),
+        ))
+
+    if svc_up("ttyd-ai-monitor.service") or url_tcp_up(TTYD_URL, timeout=0.25):
+        specs.append((
+            "ttyd AI Monitor",
+            "host :7681",
+            TTYD_URL,
+            "ttyd",
+            "Restart",
+            lambda: svc_up("ttyd-ai-monitor.service"),
+        ))
+
+    pbs_active = svc_up("proxmox-backup-proxy.service")
+    if PBS_URL or pbs_active:
+        pbs_target_url = _default_pbs_url()
+        specs.append((
+            "Proxmox Backup Server",
+            "host :8007",
+            pbs_target_url,
+            "",
+            "",
+            lambda a=pbs_active, u=pbs_target_url: a or url_tcp_up(u),
+        ))
+
+    specs.append((
+        "Proxmox VE",
+        "host :8006",
+        PVE_URL,
+        "",
+        "",
+        lambda: svc_up("pveproxy.service"),
+    ))
+
+    if not specs:
+        return []
+
+    max_w = min(8, len(specs))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
+        checks = list(pool.map(lambda item: item[5](), specs))
+
+    out = []
+    for (name, sub, url, rst_id, rst_lbl, _), is_up in zip(specs, checks):
+        out.append({
+            "name": name,
+            "sub": sub,
+            "url": url,
+            "up": bool(is_up),
+            "restart_id": rst_id,
+            "restart_label": rst_lbl,
+        })
+    return out
 
 
 def _sample_once():
     h = collect_host()
     g = collect_guests()
     gpu = collect_gpu()
+    svcs = collect_services(gpu)
     with _TELEM_LOCK:
         _TELEM_CACHE["host"] = h
+        _TELEM_CACHE["services"] = svcs
         _TELEM_CACHE["guests"] = g
         _TELEM_CACHE["gpu"] = gpu
         _TELEM_CACHE["ts"] = time.monotonic()
@@ -874,13 +1277,23 @@ def _ensure_sampler():
 
 def collect_telemetry():
     _ensure_sampler()
-    for _ in range(15):
+    for _ in range(25):
         with _TELEM_LOCK:
             if _TELEM_CACHE["ts"] > 0.0:
-                return _TELEM_CACHE["host"], _TELEM_CACHE["guests"], _TELEM_CACHE["gpu"]
+                return (
+                    _TELEM_CACHE["host"],
+                    _TELEM_CACHE["services"],
+                    _TELEM_CACHE["guests"],
+                    _TELEM_CACHE["gpu"],
+                )
         time.sleep(0.1)
     with _TELEM_LOCK:
-        return _TELEM_CACHE["host"], _TELEM_CACHE["guests"], _TELEM_CACHE["gpu"]
+        return (
+            _TELEM_CACHE["host"],
+            _TELEM_CACHE["services"],
+            _TELEM_CACHE["guests"],
+            _TELEM_CACHE["gpu"],
+        )
 
 
 def ollama_inspect_page():
@@ -981,72 +1394,7 @@ if HERMES_CT:
 
 
 def collect_status():
-    host_info, guests, gpu = collect_telemetry()
-    ct_up = _lxc_running(INFERENCE_CT) if INFERENCE_CT else True
-    any_amd = any(x.get("kind") == "amdgpu" for x in (gpu.get("gpus") or []))
-
-    services = []
-    if OLLAMA_URL:
-        ollama_ok = ct_up and (api_up(f"{OLLAMA_URL}/api/tags") or url_tcp_up(OLLAMA_URL))
-        ollama_name = OLLAMA_LABEL or ("Ollama (Vulkan iGPU)" if any_amd else "Ollama")
-        services.append({
-            "name": ollama_name,
-            "sub": url_port_label(INFERENCE_CT, OLLAMA_URL),
-            "url": "/ollama",
-            "up": ollama_ok,
-            "restart_id": "ollama_svc",
-            "restart_label": "Restart Ollama",
-        })
-
-    if OPENWEBUI_URL:
-        services.append({
-            "name": "Open WebUI",
-            "sub": url_port_label(INFERENCE_CT, OPENWEBUI_URL),
-            "url": OPENWEBUI_URL,
-            "up": api_up(OPENWEBUI_URL) or url_tcp_up(OPENWEBUI_URL),
-            "restart_id": "ct_infer" if INFERENCE_CT else "",
-            "restart_label": f"Reboot CT {INFERENCE_CT}" if INFERENCE_CT else "",
-        })
-
-    if STRATA_URL:
-        services.append({
-            "name": STRATA_LABEL,
-            "sub": url_port_label(INFERENCE_CT, STRATA_URL),
-            "url": "/strata",
-            "up": api_up(f"{STRATA_URL}/v1/models", STRATA_KEY) or url_tcp_up(STRATA_URL),
-            "restart_id": "ct_infer" if INFERENCE_CT else "",
-            "restart_label": f"Reboot CT {INFERENCE_CT}" if INFERENCE_CT else "",
-        })
-
-    if HERMES_URL:
-        services.append({
-            "name": "Hermes Gateway",
-            "sub": url_port_label(HERMES_CT, HERMES_URL),
-            "url": "/hermes",
-            "up": api_up(f"{HERMES_URL}/v1/models", HERMES_KEY) or url_tcp_up(HERMES_URL),
-            "restart_id": "ct_hermes" if HERMES_CT else "",
-            "restart_label": f"Reboot CT {HERMES_CT}" if HERMES_CT else "",
-        })
-
-    if svc_up("ttyd-ai-monitor.service") or url_tcp_up(TTYD_URL, timeout=0.25):
-        services.append({
-            "name": "ttyd AI Monitor",
-            "sub": "host :7681",
-            "url": TTYD_URL,
-            "up": svc_up("ttyd-ai-monitor.service"),
-            "restart_id": "ttyd",
-            "restart_label": "Restart",
-        })
-
-    services.append({
-        "name": "Proxmox VE",
-        "sub": "host :8006",
-        "url": PVE_URL,
-        "up": svc_up("pveproxy.service"),
-        "restart_id": "",
-        "restart_label": "",
-    })
-
+    host_info, services, guests, gpu = collect_telemetry()
     return {
         "version": APP_VERSION,
         "node": NODE_NAME,
@@ -1067,7 +1415,7 @@ HTML = (
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; padding: 28px 20px; background: #111214; color: #d8dde6; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  .wrap { max-width: 980px; margin: 0 auto; }
+  .wrap { max-width: 1080px; margin: 0 auto; }
   header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid #262930; }
   .brand { font: 600 15px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #eceff4; }
   .brand span { color: #7d8590; font-weight: 400; }
@@ -1109,7 +1457,7 @@ HTML = (
   .btn:disabled { opacity: .5; cursor: wait; }
   .btn-stop { color: #f47067; border-color: #3d2628; }
   .btn-stop:hover { background: #2d1b1d; border-color: #6e363a; color: #ff938a; }
-  .m-col { min-width: 145px; }
+  .m-col { min-width: 132px; }
   .m-row { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #d8dde6; }
   .m-row small { color: #7d8590; font-size: 11px; }
   .bar-bg { height: 5px; background: #262930; border-radius: 2px; overflow: hidden; margin-top: 3px; }
@@ -1181,7 +1529,7 @@ HTML = (
     </table>
   </div>
 
-  <div class="panel">
+  <div class="panel" id="gpu-panel">
     <div class="panel-hd"><b id="gpu-title" style="font-weight:600">GPU / VRAM</b> <span id="gpu-src">--</span></div>
     <div id="gpu-box" class="empty">loading...</div>
   </div>
@@ -1196,6 +1544,7 @@ HTML = (
           <th>State</th>
           <th>CPU</th>
           <th>RAM</th>
+          <th>Disk</th>
           <th style="text-align:right">Actions</th>
         </tr>
       </thead>
@@ -1212,6 +1561,9 @@ HTML = (
 const LOCAL_TZ = "__TZ__";
 const LOCAL_TZ_LBL = "__TZ_LBL__";
 
+function esc(v){
+  return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
 function barCls(pct){
   if (pct >= 90) return "crit";
   if (pct >= 75) return "warn";
@@ -1223,6 +1575,12 @@ function clamp(v){
 function fmtGib(v){
   const n = Number(v) || 0;
   return n < 10 ? n.toFixed(2) : n.toFixed(1);
+}
+function fmtCapGib(v){
+  const n = Number(v) || 0;
+  if (n <= 0) return "0";
+  if (n >= 10 && Math.abs(n - Math.round(n)) < 0.05) return n.toFixed(0);
+  return n.toFixed(1);
 }
 async function refresh(){
   const d = await (await fetch("/api/status", {cache: "no-store"})).json();
@@ -1274,15 +1632,17 @@ async function refresh(){
     const ext = s.url.startsWith("http");
     const targetAttr = ext ? ` target="_blank" rel="noopener"` : "";
     const openLbl = ext ? "Open &#8599;" : "Inspect";
-    const rst = s.restart_id ? `<button class="btn" data-id="${s.restart_id}" data-label="${s.restart_label}" onclick="rstSvc(this)">${s.restart_label}</button>` : "";
-    tr.innerHTML = `<td><span class="st ${s.up ? "up" : "down"}"><span class="dot"></span>${s.up ? "up" : "down"}</span></td><td class="svc">${s.name}</td><td class="mono">${s.sub}</td><td class="mono">${s.url}</td><td class="act"><a class="btn" href="${s.url}"${targetAttr}>${openLbl}</a>${rst}</td>`;
+    const rst = s.restart_id ? `<button class="btn" data-id="${esc(s.restart_id)}" data-label="${esc(s.restart_label)}" onclick="rstSvc(this)">${esc(s.restart_label)}</button>` : "";
+    tr.innerHTML = `<td><span class="st ${s.up ? "up" : "down"}"><span class="dot"></span>${s.up ? "up" : "down"}</span></td><td class="svc">${esc(s.name)}</td><td class="mono">${esc(s.sub)}</td><td class="mono">${esc(s.url)}</td><td class="act"><a class="btn" href="${esc(s.url)}"${targetAttr}>${openLbl}</a>${rst}</td>`;
     tb.appendChild(tr);
   }
 
+  const gpanel = document.getElementById("gpu-panel");
   const gbox = document.getElementById("gpu-box");
   const gsrc = document.getElementById("gpu-src");
   const gtitle = document.getElementById("gpu-title");
   const g = d.gpu || {};
+  gpanel.style.display = (g.visible === false) ? "none" : "";
   gsrc.textContent = g.source || "gpu";
   if (g.ok && g.gpus && g.gpus.length) {
     const hasAmd = g.gpus.some(x => x.kind === "amdgpu");
@@ -1307,19 +1667,19 @@ async function refresh(){
           ? ` &middot; ${x.power_w.toFixed(0)}/${x.power_lim_w.toFixed(0)}W`
           : ` &middot; ${x.power_w.toFixed(1)}W`;
       }
-      const clkTxt = x.sclk ? ` &middot; ${x.sclk}` : "";
+      const clkTxt = x.sclk ? ` &middot; ${esc(x.sclk)}` : "";
       const splitHtml = x.kind === "amdgpu"
         ? `<div class="gpu-spec">UMA ${x.uma_used_gib.toFixed(2)}/${x.uma_total_gib.toFixed(1)}G &middot; GTT ${x.gtt_used_gib.toFixed(2)}/${x.gtt_total_gib.toFixed(1)}G</div>`
         : "";
       const vramTxt = `${x.vram_used_gib.toFixed(2)} / ${x.vram_total_gib.toFixed(1)} GiB`;
       const memLbl = x.kind === "amdgpu" ? `Active GPU Mem (${vramTxt})` : `VRAM (${vramTxt})`;
-      return `<div class="gpu-row"><div><div class="gpu-name">${x.name}</div><div class="gpu-spec">${tempTxt}${pwrTxt}${clkTxt}</div>${splitHtml}</div><div><div class="m-row"><span>GPU Core</span><small>${u.toFixed(0)}%</small></div><div class="bar-bg"><div class="bar-fill ${barCls(u)}" style="width:${u}%"></div></div></div><div><div class="m-row"><span>${memLbl}</span><small>${vp.toFixed(0)}%</small></div><div class="bar-bg"><div class="bar-fill ${barCls(vp)}" style="width:${vp}%"></div></div></div></div>`;
+      return `<div class="gpu-row"><div><div class="gpu-name">${esc(x.name)}</div><div class="gpu-spec">${tempTxt}${pwrTxt}${clkTxt}</div>${splitHtml}</div><div><div class="m-row"><span>GPU Core</span><small>${u.toFixed(0)}%</small></div><div class="bar-bg"><div class="bar-fill ${barCls(u)}" style="width:${u}%"></div></div></div><div><div class="m-row"><span>${memLbl}</span><small>${vp.toFixed(0)}%</small></div><div class="bar-bg"><div class="bar-fill ${barCls(vp)}" style="width:${vp}%"></div></div></div></div>`;
     }).join("");
     let modelsHtml = "";
     if (hasOllama) {
       const models = g.models || [];
       const pills = models.length
-        ? models.map(m => `<span class="m-pill">${m.name} (${m.size_gib}G &middot; ${m.gpu_pct}% GPU &middot; ctx ${m.ctx})</span>`).join("")
+        ? models.map(m => `<span class="m-pill">${esc(m.name)} (${m.size_gib}G &middot; ${m.gpu_pct}% GPU &middot; ctx ${m.ctx})</span>`).join("")
         : `<span>none resident in VRAM</span>`;
       const warmBtn = g.warmup_configured
         ? `<button class="btn" onclick="warmupGpu(this)">Warmup GPU</button>`
@@ -1338,7 +1698,7 @@ async function refresh(){
   const guests = d.guests || [];
   let runCount = 0;
   if (!guests.length) {
-    gtb.innerHTML = `<tr><td colspan="6" class="empty">No LXC or QEMU guests found</td></tr>`;
+    gtb.innerHTML = `<tr><td colspan="7" class="empty">No LXC or QEMU guests found</td></tr>`;
   } else {
     for (const c of guests) {
       const up = c.status === "running";
@@ -1350,15 +1710,28 @@ async function refresh(){
       const cores = c.cpus ? `${c.cpus}c` : "--";
       const cpuTxt = up ? `${cpuPct.toFixed(1)}%` : "--";
       const usedG = up ? fmtGib(c.mem_gib) : "0.00";
-      const maxG = c.maxmem_gib >= 10 ? c.maxmem_gib.toFixed(0) : c.maxmem_gib.toFixed(1);
+      const maxG = fmtCapGib(c.maxmem_gib);
       const ramTxt = c.maxmem_gib > 0 ? `${usedG}/${maxG}G` : `${usedG}G`;
       const ramPctTxt = up ? `${ramPct.toFixed(1)}%` : "--";
+
+      const hasDiskUsed = c.disk_used_gib !== null && c.disk_used_gib !== undefined;
+      const hasDiskTot = (Number(c.disk_total_gib) || 0) > 0;
+      const diskPct = (c.disk_pct !== null && c.disk_pct !== undefined) ? clamp(c.disk_pct) : 0;
+      const diskUsedTxt = hasDiskUsed ? fmtGib(c.disk_used_gib) : "--";
+      const diskTotTxt = hasDiskTot ? fmtCapGib(c.disk_total_gib) : "--";
+      const diskTxt = hasDiskTot ? `${diskUsedTxt}/${diskTotTxt}G` : (hasDiskUsed ? `${diskUsedTxt}G` : "--");
+      const diskPctTxt = (c.disk_pct !== null && c.disk_pct !== undefined) ? `${diskPct.toFixed(1)}%` : "--";
+      const diskFreeTip = (c.disk_free_gib !== null && c.disk_free_gib !== undefined) ? ` title="${fmtGib(c.disk_free_gib)} GiB free"` : "";
+
       const targetLbl = `${prefix} ${c.vmid} (${c.name})`;
+      const openBtn = (up && c.url)
+        ? `<a class="btn" href="${esc(c.url)}" target="_blank" rel="noopener">Open &#8599;</a>`
+        : "";
       const btns = up
-        ? `<button class="btn" data-kind="${kind}" data-vmid="${c.vmid}" data-act="reboot" data-label="${targetLbl}" onclick="guestAct(this)">Reboot</button><button class="btn btn-stop" data-kind="${kind}" data-vmid="${c.vmid}" data-act="stop" data-label="${targetLbl}" onclick="guestAct(this)">Stop</button>`
-        : `<button class="btn" data-kind="${kind}" data-vmid="${c.vmid}" data-act="start" data-label="${targetLbl}" onclick="guestAct(this)">Start</button>`;
+        ? `${openBtn}<button class="btn" data-kind="${esc(kind)}" data-vmid="${c.vmid}" data-act="reboot" data-label="${esc(targetLbl)}" onclick="guestAct(this)">Reboot</button><button class="btn btn-stop" data-kind="${esc(kind)}" data-vmid="${c.vmid}" data-act="stop" data-label="${esc(targetLbl)}" onclick="guestAct(this)">Stop</button>`
+        : `<button class="btn" data-kind="${esc(kind)}" data-vmid="${c.vmid}" data-act="start" data-label="${esc(targetLbl)}" onclick="guestAct(this)">Start</button>`;
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td><span class="st ${up ? "up" : "down"}"><span class="dot"></span><span class="svc">${prefix} ${c.vmid}</span></span> <span class="mono">${c.name}</span></td><td><span class="tag">${kind}</span></td><td class="mono">${c.status}</td><td class="m-col"><div class="m-row"><span>${cpuTxt}</span><small>${cores}</small></div><div class="bar-bg"><div class="bar-fill ${barCls(cpuPct)}" style="width:${cpuPct}%"></div></div></td><td class="m-col"><div class="m-row"><span>${ramTxt}</span><small>${ramPctTxt}</small></div><div class="bar-bg"><div class="bar-fill ${barCls(ramPct)}" style="width:${ramPct}%"></div></div></td><td class="act">${btns}</td>`;
+      tr.innerHTML = `<td><span class="st ${up ? "up" : "down"}"><span class="dot"></span><span class="svc">${prefix} ${c.vmid}</span></span> <span class="mono">${esc(c.name)}</span></td><td><span class="tag">${esc(kind)}</span></td><td class="mono">${esc(c.status)}</td><td class="m-col"><div class="m-row"><span>${cpuTxt}</span><small>${esc(cores)}</small></div><div class="bar-bg"><div class="bar-fill ${barCls(cpuPct)}" style="width:${cpuPct}%"></div></div></td><td class="m-col"><div class="m-row"><span>${ramTxt}</span><small>${ramPctTxt}</small></div><div class="bar-bg"><div class="bar-fill ${barCls(ramPct)}" style="width:${ramPct}%"></div></div></td><td class="m-col"${diskFreeTip}><div class="m-row"><span>${diskTxt}</span><small>${diskPctTxt}</small></div><div class="bar-bg"><div class="bar-fill ${barCls(diskPct)}" style="width:${diskPct}%"></div></div></td><td class="act">${btns}</td>`;
       gtb.appendChild(tr);
     }
   }
@@ -1494,8 +1867,16 @@ class H(BaseHTTPRequestHandler):
             cmd, blocking = RESTART_TARGETS[target]
             if blocking:
                 subprocess.run(cmd, check=False, timeout=15)
+                threading.Thread(target=_sample_once, daemon=True).start()
             else:
-                threading.Thread(target=subprocess.run, args=(cmd,), kwargs={"check": False, "timeout": 60}, daemon=True).start()
+                def _run_rst():
+                    subprocess.run(cmd, check=False, timeout=60)
+                    try:
+                        _sample_once()
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_run_rst, daemon=True).start()
             b = json.dumps({"ok": True, "target": target}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1510,7 +1891,15 @@ class H(BaseHTTPRequestHandler):
                 _, _, _, kind, vmid, act = parts
                 if kind in ("lxc", "qemu") and vmid.isdigit() and act in ("start", "reboot", "stop", "shutdown"):
                     bin_cmd = "/usr/sbin/pct" if kind == "lxc" else "/usr/sbin/qm"
-                    threading.Thread(target=subprocess.run, args=([bin_cmd, act, vmid],), kwargs={"check": False, "timeout": 60}, daemon=True).start()
+
+                    def _run_guest_act():
+                        subprocess.run([bin_cmd, act, vmid], check=False, timeout=60)
+                        try:
+                            _sample_once()
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_run_guest_act, daemon=True).start()
                     b = json.dumps({"ok": True, "kind": kind, "vmid": int(vmid), "action": act}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")

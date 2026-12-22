@@ -37,7 +37,20 @@ HERMES_CT=
 HERMES_URL=
 HERMES_KEY=CHANGE_ME
 
-# Host web terminal (ttyd) and Proxmox VE web UI links
+# Host web terminal (ttyd), Proxmox VE, and optional Proxmox Backup Server links
 # Defaults automatically to http://<hostname>:7681 and https://<hostname>:8006
+# (PBS auto-appears on port 8007 when proxmox-backup-proxy.service is active)
 #TTYD_URL=http://192.0.2.10:7681
 #PVE_URL=https://192.0.2.10:8006
+#PBS_URL=https://192.0.2.10:8007
+
+# GPU panel visibility: auto (default: shown when a GPU or OLLAMA_URL is active), always, or hide
+#GPU_PANEL=auto
+
+# Optional additional HTTP/TCP services shown in the Services table
+# Semicolon-separated entries: Name|Target|URL  (optional 4th field |ProbeURL for local health check)
+#EXTRA_SERVICES="Reverse Proxy|CT 250 :81|http://192.0.2.250:81;Grafana|CT 250 :3030|http://192.0.2.250:3030"
+
+# Optional per-guest web URLs (adds an "Open ↗" launch button to running LXC/QEMU rows)
+# Space- or semicolon-separated vmid=url pairs
+#GUEST_URLS="100=http://192.0.2.100 108=http://192.0.2.108 250=http://192.0.2.250:81"

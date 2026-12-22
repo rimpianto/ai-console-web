@@ -6,15 +6,17 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.10.1"
 NODE_NAME = os.environ.get("NODE_LABEL", socket.gethostname().split(".")[0])
 
 HOST = os.environ.get("AI_CONSOLE_HOST", "0.0.0.0")
@@ -103,17 +105,62 @@ EXTRA_SERVICES = _parse_extra_services(os.environ.get("EXTRA_SERVICES", ""))
 GUEST_URLS = _parse_guest_urls(os.environ.get("GUEST_URLS", ""))
 
 
+_TLS_NOVERIFY = ssl.create_default_context()
+_TLS_NOVERIFY.check_hostname = False
+_TLS_NOVERIFY.verify_mode = ssl.CERT_NONE
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_PROBE_OPENER = urllib.request.build_opener(
+    _NoRedirectHandler(),
+    urllib.request.HTTPSHandler(context=_TLS_NOVERIFY),
+)
+
+
 def url_tcp_up(url, timeout=1.2):
     try:
         u = urlparse(url)
+        scheme = (u.scheme or "").lower()
         host = u.hostname
-        port = u.port or (443 if u.scheme == "https" else 80)
+        port = u.port or (443 if scheme == "https" else 80)
         if not host:
             return False
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            if scheme == "https":
+                with _TLS_NOVERIFY.wrap_socket(sock, server_hostname=host):
+                    return True
             return True
     except Exception:
         return False
+
+
+def url_probe_up(url, timeout=1.5):
+    if not url:
+        return False
+    u = urlparse(url)
+    scheme = (u.scheme or "").lower()
+    if scheme in ("http", "https"):
+        for method in ("HEAD", "GET"):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    method=method,
+                    headers={"User-Agent": f"ai-console-web/{APP_VERSION}"},
+                )
+                with _PROBE_OPENER.open(req, timeout=timeout) as r:
+                    return 100 <= r.status < 500
+            except urllib.error.HTTPError as e:
+                if method == "HEAD" and e.code in (405, 501):
+                    continue
+                return 100 <= e.code < 500
+            except Exception:
+                return False
+        return False
+    return url_tcp_up(url, timeout=timeout)
 
 
 def url_port_label(ct_id, url):
@@ -1183,7 +1230,7 @@ def collect_services(gpu):
             es["url"],
             "",
             "",
-            lambda ct=es_ct, pr=es_probe: (not ct or _lxc_running(ct)) and url_tcp_up(pr),
+            lambda ct=es_ct, pr=es_probe: (not ct or _lxc_running(ct)) and url_probe_up(pr),
         ))
 
     if svc_up("ttyd-ai-monitor.service") or url_tcp_up(TTYD_URL, timeout=0.25):
@@ -1205,7 +1252,7 @@ def collect_services(gpu):
             pbs_target_url,
             "",
             "",
-            lambda a=pbs_active, u=pbs_target_url: a or url_tcp_up(u),
+            lambda a=pbs_active, u=pbs_target_url: a or url_probe_up(u),
         ))
 
     specs.append((
